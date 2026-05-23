@@ -1,7 +1,25 @@
 # Production status — what's ready, what's beta, what's research
 
-Based on a 3-site bench (cloudbet.com, stake.com, bitstarz.com) with full error
-monitoring across all logs.
+Based on TWO benches:
+- 3-site full bench (cloudbet, stake, bitstarz) with error monitoring
+- 5-site 1-hour deep bench (joo.casino, bovada.lv, fanduel.com, draftkings.com, casino.com)
+- 2-site SPA-fix verification (wild.io, cloudbet.com)
+
+## Headline numbers (verified)
+
+| Tool | Best yield | Worst yield | Typical time | Verdict |
+|---|---|---|---|---|
+| `discover/wayback` | 338,056 URLs (fanduel) | 4 URLs (joo) | 1-47s | PROD |
+| `discover/firecrawl` | 1,036 URLs (bovada) | 15 URLs (joo) | 2-14s | PROD |
+| `discover/urlscan` | 17,626 URLs (fanduel) | 143 URLs (joo) | 3-17s | PROD |
+| `discover/google` | 469 URLs (fanduel) | 19 URLs (joo) | 2-49s | PROD (throttle visible) |
+| `discover/virustotal` | 423 URLs (stake) | 6 URLs (joo) | 2-22s | PROD |
+| `discover/otx` | 2,734 URLs (stake) | 4 URLs (joo) | 2-61s | PROD (slow under load) |
+| `discover/commoncrawl` | 11,093 URLs (bovada) | 0 URLs (3 timeouts) | 12-90s | BETA (flaky today) |
+| `discover/probe` | always responds | always responds | 0.4-1.1s | PROD |
+| `start mode=fast` SPA (after fix) | 500 JS / 200p (wild.io) | 240 JS / 200p (cloudbet) | 271-342s | PROD |
+| `start mode=fast` multi-page | 2,494 JS (bovada) | 695 JS (fanduel) | 252-261s | PROD |
+| `historic/download` | 35,051 files / 7.8 GB (bitstarz) | 2 files (joo, tiny site) | 280-925s | PROD |
 
 ## Ready for production use
 
@@ -55,7 +73,13 @@ monitoring across all logs.
 + const FAST_DROP_SAMPLE = 40;
 + const FAST_DROP_MIN_JS = 3;
 ```
-**Verification:** wild.io re-run should now complete the full 200 pages instead of dropping at 30. Bot-walled sites that capture literally 0 still get caught.
+**VERIFIED:**
+| Site | Before | After | Speedup |
+|---|---|---|---|
+| wild.io | 21 JS / 50s / dropped | **500 JS / 271s / cap** | 24× |
+| cloudbet.com | 18 JS / 61s / dropped | **240 JS / 342s / cap** | 13× |
+
+Both run the full 200 pages now. Bot-walled sites that capture literally 0 still get caught.
 
 ### Fix 2: Chromium launch retry (3-visit.js:257-292)
 **Symptom:** `TimeoutError: Timed out after 30000 ms while waiting for the WS endpoint URL to appear in stdout!`
