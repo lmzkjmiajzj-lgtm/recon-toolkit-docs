@@ -277,9 +277,78 @@ Simpler than cdx-fast: just round-robin all proxies (line 73). No hedging becaus
 
 ---
 
+## chrome-visit
+
+**Source:** `/home/claude-user/recon-toolkit/chrome-visit/main.go`
+**Purpose:** Go-native headless Chrome crawler using chromedp. Replaces puppeteer for non-CF sites.
+
+### Why chromedp instead of puppeteer
+
+Puppeteer (Node.js) adds ~200ms startup overhead per tab and consumes 3x more RAM. chromedp talks Chrome DevTools Protocol directly from Go -- same stealth, 20x less overhead. For sites without Cloudflare protection, this is the fast path.
+
+### Algorithm
+
+```
+1. Load URL file (one URL per line)
+2. Launch Chrome with stealth flags + proxy
+3. Phase-based timeout tuning:
+   - Initial phase (first 20 URLs): 5s timeout (cold caches, DNS)
+   - Mid phase (20-80%): 3s timeout (steady state)
+   - Tail phase (last 20%): 2s timeout (cleanup)
+4. Concurrent tabs (default 50, configurable)
+5. Each tab: navigate, wait for load, inject stealth JS
+6. Adaptive mode (--adaptive): monitor failure rate
+   - >40% failures: increase timeout
+   - >60% failures: reduce concurrency
+   - >80% failures: signal fallback to puppeteer
+```
+
+### Stealth JS
+
+Injected before every page load:
+- Removes `navigator.webdriver` flag
+- Spoofs `navigator.languages` and `navigator.plugins`
+- Adds `window.chrome` runtime object
+- Patches `navigator.permissions.query`
+
+### Speed
+
+23 URLs/s on non-CF sites (50 tabs, 3s avg). vs puppeteer at 1.2 URLs/s.
+
+---
+
+## Docker deployment
+
+**Source:** `/home/claude-user/recon-toolkit/docker-build/`
+**Image:** `recon-toolkit:latest` (240MB)
+
+### What's in the container
+
+All Go binaries (pre-built), jxscout, chromium, tinyproxy, openssh-server (for crawl-api's SSH-to-self pattern). Managed by supervisord:
+
+| Process | Port | Purpose |
+|---|---|---|
+| crawl-api | 7778 | Main HTTP API |
+| unified-api | 7780 | SSE streaming + job tracking |
+| jxscout | 8080 | MITM JS capture |
+| tinyproxy | 9090 | Upstream to webshare residential |
+| vt-api | 7771 | VirusTotal wrapper |
+| sshd | 22 | Internal (crawl-api SSH-to-self) |
+
+### SSH-to-self trick
+
+crawl-api hardcodes `ssh claude-user@64.227.9.11` for all droplet commands. In the container, `~/.ssh/config` maps `64.227.9.11` to `127.0.0.1` with a local SSH key. The same code that works across two boxes works inside a single container.
+
+```bash
+docker build -t recon-toolkit:latest -f docker-build/Dockerfile docker-build/
+docker run -d -p 7778:7778 -p 7780:7780 recon-toolkit:latest
+```
+
+---
+
 ## wayback-dl
 
-**Source:** `/home/claude-user/wayback-dl/main.go` (1154 lines)
+**Source:** `/home/claude-user/wayback-dl/main.go` (~1200 lines)
 **Purpose:** Bulk historic download of every Wayback snapshot for a domain. The biggest binary in the toolkit.
 
 ### The pool architecture
@@ -307,18 +376,20 @@ freePool    = PROXYMAX scraped free proxies
 
 `pickProxy()` at line 138 does 80/20 split via `poolIdx % 10 >= 8`. Premium is the workhorse, free is overflow.
 
-### CDX page fetch
+### CDX FULL BLAST mode
 
 Before downloading, get the list of every snapshot. Two stages:
 
-1. **Page count** (line 847): one request for `?showNumPages=true` to learn how many pages exist.
-2. **Parallel page fetch** (line 879): all pages fired with `pgSem` semaphore (50 concurrent). Each page gets up to 80 retries with proxy rotation.
+1. **Page count**: one request for `?showNumPages=true` to learn how many pages exist.
+2. **FULL BLAST page fetch**: ALL pages launched as goroutines simultaneously -- no semaphore, no concurrency limit. Each page gets 20 retries with 15s timeout (was 80 retries x 60s). Proxy pool provides natural backpressure via 1500+ proxies.
 
-Output stored in `pageMap` (`sync.Map`), then deduped by `digest` (line 1000) — CDX's `collapse=digest` only collapses *consecutive* duplicates, so cross-page dupes still exist.
+**Result: 35 pages/s** (was 0.43 pages/s with old 50-semaphore approach).
+
+Output stored in `pageMap` (`sync.Map`), then deduped by `digest` -- CDX's `collapse=digest` only collapses *consecutive* duplicates, so cross-page dupes still exist.
 
 CDX list cached at `recon-cache/wayback-index/<domain>.json`.
 
-### Download phase
+### Download phase (with S3 streaming)
 
 `dl()` at line 574. For each entry:
 
@@ -331,10 +402,20 @@ CDX list cached at `recon-cache/wayback-index/<domain>.json`.
 4. On 429: park 30s, retry.
 5. On 5xx: retry (transient Wayback overload).
 6. On 4xx (404/403/410): mark done, don't retry next run.
-7. On 200: write file using `<digest>.<ext>` naming.
+7. On 200: S3 STREAM MODE — upload directly from RAM to S3 (no disk write).
+   Acquires slot from 500-cap semaphore (backpressure if 500 uploads in flight).
+   Uses shared http.Client with 500 MaxConnsPerHost connection pool.
 ```
 
 `extFromMime()` (line 556) derives extension from CDX's `mimetype` field — no need to inspect body.
+
+### S3 native streaming
+
+`initS3()` creates a dedicated `http.Client` with aggressive connection pooling:
+- 500 `MaxConnsPerHost` / 600 `MaxIdleConns` / 90s `IdleConnTimeout`
+- 500 concurrent upload semaphore (500 x 200KB avg = ~100MB RAM cap)
+- Backpressure: download goroutines block when all 500 slots occupied
+- Progress tracking: `s3:OK 4521/892MB` appended to status line
 
 ### Resume manifest
 
@@ -352,9 +433,9 @@ Per-proxy stats persist across runs in SQLite (`/home/claude-user/wayback-dl/pro
 
 ### Output
 
-Files at `./wayback-<domain-dashed>/<digest>.<ext>`. Stats at `recon-cache/wayback-index/<domain>.stats.json` (downloaded/failed/skipped/retried/bytes/duration/speed).
+Files streamed to S3 at `wayback/<domain>/<digest>.<ext>` (or local disk in non-S3 mode). Stats at `recon-cache/wayback-index/<domain>.stats.json` (downloaded/failed/skipped/retried/bytes/duration/speed).
 
-Typical throughput: **400-500 files/sec sustained**, sometimes 800+. Single-IP would do <10/sec before getting park-walled.
+Typical throughput: **542 files/sec sustained** (hilton.com benchmark), **337/s** (softswiss 71k files in 3m32s). Single-IP would do <10/sec before getting park-walled.
 
 ---
 

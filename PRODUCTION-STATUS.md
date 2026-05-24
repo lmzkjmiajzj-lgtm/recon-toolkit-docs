@@ -21,6 +21,17 @@ Based on TWO benches:
 | `start mode=fast` multi-page | 2,494 JS (bovada) | 695 JS (fanduel) | 252-261s | PROD |
 | `historic/download` | 35,051 files / 7.8 GB (bitstarz) | 2 files (joo, tiny site) | 280-925s | PROD |
 
+## Speed benchmarks (latest)
+
+| Operation | Speed | Notes |
+|---|---|---|
+| wayback-dl download | **542/s sustained** | hilton.com, 5000 workers, S3 streaming |
+| wayback-dl (softswiss) | **337/s** | 71k files in 3m32s |
+| CDX FULL BLAST | **35 pages/s** | No semaphore, 1 goroutine/page (was 0.43/s) |
+| JS crawl (chromedp) | **23 URLs/s** | Non-CF sites, Go-native chrome-visit |
+| JS crawl (puppeteer) | **1.2 URLs/s** | CF sites, stealth mode |
+| S3 upload throughput | **500 concurrent** | RAM->S3, ~100MB cap, connection pooling |
+
 ## Ready for production use
 
 | Endpoint | Status | Evidence |

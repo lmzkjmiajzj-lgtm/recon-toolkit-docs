@@ -389,6 +389,51 @@ The SSE implementation lives in `unified-api.go:373`. Each job has a per-subscri
 
 ---
 
+## S3 endpoints
+
+### `GET /api/s3/list?prefix=X`
+
+List objects in the S3 bucket under a given prefix. Returns keys and sizes.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" \
+  'http://localhost:7778/api/s3/list?prefix=wayback/stake.com/'
+```
+
+```json
+{
+  "prefix": "wayback/stake.com/",
+  "objects": [
+    {"key": "wayback/stake.com/abc123.js", "size": 45210},
+    {"key": "wayback/stake.com/def456.html", "size": 12083}
+  ],
+  "count": 2
+}
+```
+
+---
+
+### `GET /api/s3/download?key=X`
+
+Returns a presigned URL for downloading an S3 object. Valid for 1 hour.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" \
+  'http://localhost:7778/api/s3/download?key=wayback/stake.com/abc123.js'
+```
+
+```json
+{
+  "key": "wayback/stake.com/abc123.js",
+  "url": "https://...",
+  "expires_in": "1h"
+}
+```
+
+S3 API backend: `192.34.62.213:8800` (v2 with 200 connection pool). All downloads (wayback, jxscout, urlscan, discover) auto-sync to S3 on completion.
+
+---
+
 ## Infrastructure endpoint
 
 ### `GET /api/proxy/health`

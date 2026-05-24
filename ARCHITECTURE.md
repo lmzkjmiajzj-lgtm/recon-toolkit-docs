@@ -34,8 +34,64 @@ The local box is a thin dispatcher. It owns:
 - The HTTP surface (`:7778`)
 - Job state (`jobs map[int]*CrawlJob`, in-memory, `api/main.go:117`)
 - The auth token (`apiToken`, `api/main.go:988`)
+- S3 auto-sync (all downloads stream to S3 on completion)
+- S3 retrieval endpoints (`/api/s3/list`, `/api/s3/download`)
 
 That's it. Every actual recon binary runs on the droplet. The local box reaches in via `ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 claude-user@64.227.9.11 <cmd>` (one helper, `ssh()` at `api/main.go:122`). All output paths in the JSON responses are droplet-side paths.
+
+## 1b. Adaptive crawler flow
+
+The system probes each target for Cloudflare before choosing a browser strategy:
+
+```
+/api/start?domain=X
+        │
+        ▼
+  probeCF(domain)
+  curl -sI https://domain
+  check: Server:cloudflare, cf-ray, cf-cache-status
+        │
+        ├── NOT CF ──► chrome-visit (chromedp, Go-native)
+        │               50 tabs, 3s timeout, phase-tuning
+        │               23 URLs/s throughput
+        │
+        └── CF ──────► puppeteer + stealth plugin
+                        15 tabs, networkidle2
+                        1.2 URLs/s (stealth overhead)
+                        
+  Auto-fallback: if chromedp fails (timeouts, 403s),
+  retry same domain with puppeteer+stealth
+```
+
+**chrome-visit binary** (`chrome-visit/main.go`): Go/chromedp native browser with:
+- Phase-based tuning: initial=5s (warm up), mid=3s (steady), tail=2s (cleanup)
+- Stealth JS injection (hides webdriver flag, spoofs plugins/permissions)
+- Adaptive mode: monitors failure rate, switches strategy mid-crawl
+
+## 1c. S3 streaming architecture
+
+All downloads auto-sync from RAM to S3 with zero disk writes:
+
+```
+┌─────────────┐     ┌───────────┐     ┌──────────────────┐
+│ Wayback     │     │           │     │ S3 API           │
+│ Machine     │────►│ RAM buffer│────►│ 192.34.62.213    │
+│ (5k workers)│     │           │     │ :8800 (v2)       │
+└─────────────┘     └───────────┘     └──────────────────┘
+                         │
+                    500 concurrent
+                    upload semaphore
+                    (~100MB RAM cap)
+                         │
+                    shared http.Client
+                    500 MaxConnsPerHost
+                    connection pooling
+```
+
+- **crawl-api** (`api/main.go`): `s3Sync()` uploads after every download operation (wayback, jxscout, urlscan, discover)
+- **wayback-dl** (`main.go`): `initS3()` sets up native streaming; `dl()` uploads directly from download buffer
+- **Backpressure**: download goroutines block when 500 uploads in flight
+- **Retrieval**: `/api/s3/list` and `/api/s3/download` (presigned URLs, 1h expiry)
 
 ## 2. Request flow
 
